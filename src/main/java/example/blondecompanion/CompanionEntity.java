@@ -4,7 +4,6 @@ import java.util.EnumSet;
 import java.util.UUID;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.core.particles.ParticleOptions;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
@@ -28,7 +27,6 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.MenuProvider;
 import net.minecraft.world.SimpleContainer;
 import net.minecraft.world.damagesource.DamageSource;
-import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.PathfinderMob;
@@ -184,3 +182,431 @@ public class CompanionEntity extends PathfinderMob {
 
     public boolean isSitting() { return getMode() == CompanionMode.SIT; }
     public void setSitting(boolean sit) { setMode(sit ? CompanionMode.SIT : CompanionMode.FOLLOW); }
+
+    public boolean isHuggingAnim() { return this.entityData.get(ANIM_STATE) == 1; }
+    public void spawnParticles(ParticleOptions p, int count) {
+        if (level() instanceof ServerLevel sw) {
+            sw.sendParticles(p, getX(), getY() + 1.5D, getZ(), count, 0.3D, 0.3D, 0.3D, 0.02D);
+        }
+    }
+
+    public void handleMenuAction(ServerPlayer p, int type, int val) {
+        switch (type) {
+            case 1 -> setMode(CompanionMode.byId(val));
+            case 2 -> setOutfit(val);
+            case 3 -> startHugCutscene(p);
+            case 4 -> startPetCutscene(p);
+            case 5 -> toggleBridalCarry(p);
+            case 6 -> startCoupleDance(p);
+            case 7 -> openEquipmentMenu(p);
+            case 9 -> teleportToOwner(p);
+            case 10 -> toggleOreFilterBit(val);
+            case 11 -> toggleWoodFilterBit(val);
+            case 12 -> toggleCropFilterBit(val);
+            case 13 -> finishCurrentTaskAndDeposit(p);
+        }
+    }
+
+    public void setOwnerUuid(UUID uuid) { this.ownerUuid = uuid; }
+    public UUID getOwnerUuid() { return this.ownerUuid; }
+
+    public Player getOwnerPlayer() {
+        if (this.ownerUuid != null) {
+            Player p = level().getPlayerByUUID(this.ownerUuid);
+            if (p != null) return p;
+        }
+        return level().getNearestPlayer(this, 64.0D);
+    }
+
+    @Override
+    public void tick() {
+        super.tick();
+        if (this.chatCooldown > 0) this.chatCooldown--;
+        if (!level().isClientSide) {
+            syncEquipToEntity();
+            if (getHealth() < getMaxHealth() && ++this.regenTicks >= 80) {
+                this.regenTicks = 0;
+                heal(1.0F);
+            }
+            if (this.animTimer > 0 && --this.animTimer == 0) {
+                this.entityData.set(ANIM_STATE, 0);
+            }
+            if (getMode() == CompanionMode.SLEEP && level().isDay()) {
+                wakeUpWithMorning();
+            }
+
+            Player owner = getOwnerPlayer();
+            if (owner != null) {
+                if (this.ownerUuid == null) this.ownerUuid = owner.getUUID();
+                MargoVehicleRideHandler.tickVehicleAndCarry(this, owner);
+                if (!isCarriedState() && !isPassenger() && distanceTo(owner)  0) {
+                            MargoAfkPhoneHandler.tickPhoneCutscene(this, owner, getAfkPhoneScene(), --this.afkPhoneTimer);
+                            if (this.afkPhoneTimer == 0) {
+                                this.entityData.set(AFK_PHONE_SCENE, 0);
+                            }
+                        }
+                    } else {
+                        this.afkTicks = 0;
+                        this.afkPhoneTimer = 0;
+                        if (getAfkPhoneScene() != 0) {
+                            this.entityData.set(AFK_PHONE_SCENE, 0);
+                        }
+                    }
+                    this.lastOwnerPos = owner.position();
+                }
+            }
+        }
+    }
+
+    private void syncEquipToEntity() {
+        setItemSlot(EquipmentSlot.HEAD, this.equipInv.getItem(0));
+        setItemSlot(EquipmentSlot.CHEST, this.equipInv.getItem(1));
+        setItemSlot(EquipmentSlot.LEGS, this.equipInv.getItem(2));
+        setItemSlot(EquipmentSlot.FEET, this.equipInv.getItem(3));
+
+        CompanionMode mode = getMode();
+        ItemStack best = ItemStack.EMPTY;
+        for (int i = 4; i < 13; i++) {
+            ItemStack st = this.equipInv.getItem(i);
+            if (!st.isEmpty()) {
+                if ((mode == CompanionMode.GUARD || getTarget() != null) && st.getItem() instanceof SwordItem) { best = st; break; }
+                if (mode == CompanionMode.MINE && st.getItem() instanceof PickaxeItem) { best = st; break; }
+                if (mode == CompanionMode.CHOP && st.getItem() instanceof AxeItem) { best = st; break; }
+                if (mode == CompanionMode.FISH && st.getItem() instanceof FishingRodItem) { best = st; break; }
+                if (mode == CompanionMode.FARM && st.getItem() instanceof HoeItem) { best = st; break; }
+            }
+        }
+        if (best.isEmpty()) best = this.equipInv.getItem(4);
+        setItemSlot(EquipmentSlot.MAINHAND, best);
+    }
+
+    private void checkToolRequirementForMode(CompanionMode mode) {
+        String needed = switch (mode) {
+            case MINE -> "pickaxe";
+            case CHOP -> "axe";
+            case FISH -> "rod";
+            case GUARD -> "sword";
+            default -> null;
+        };
+
+        if (needed == null || hasToolTypeInHotbar(needed)) return;
+        if (tryTakeToolFromPinkChest(needed)) {
+            sendRareMessage("Взяла инструмент из своего розового сундучка!");
+            return;
+        }
+        this.pendingToolRequest = needed;
+        Player owner = getOwnerPlayer();
+        if (owner != null) {
+            String ru = switch (needed) {
+                case "pickaxe" -> "кирки";
+                case "axe" -> "топора";
+                case "rod" -> "удочки";
+                default -> "меча";
+            };
+            MutableComponent msg = Component.literal("<Марго> У меня нет " + ru + " и в сундуке пусто. Дашь мне? ")
+                    .append(Component.literal("[Дать]")
+                            .withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD)
+                            .withStyle(s -> s.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/margotool yes"))))
+                    .append(Component.literal(" "))
+                    .append(Component.literal("[Не сейчас]")
+                            .withStyle(ChatFormatting.RED)
+                            .withStyle(s -> s.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/margotool no"))));
+            owner.displayClientMessage(msg, false);
+        }
+    }
+
+    private boolean hasToolTypeInHotbar(String type) {
+        for (int i = 4; i < 13; i++) {
+            if (matchesToolType(this.equipInv.getItem(i), type)) return true;
+        }
+        return false;
+    }
+
+    private boolean matchesToolType(ItemStack st, String type) {
+        if (st.isEmpty()) return false;
+        return switch (type) {
+            case "pickaxe" -> st.getItem() instanceof PickaxeItem;
+            case "axe" -> st.getItem() instanceof AxeItem;
+            case "rod" -> st.getItem() instanceof FishingRodItem;
+            case "sword" -> st.getItem() instanceof SwordItem;
+            default -> false;
+        };
+    }
+
+    private boolean tryTakeToolFromPinkChest(String type) {
+        BlockPos chestPos = findNearestPinkChest(24);
+        if (chestPos != null) {
+            BlockEntity be = level().getBlockEntity(chestPos);
+            if (be instanceof Container inv) {
+                for (int s = 0; s < inv.getContainerSize(); s++) {
+                    ItemStack st = inv.getItem(s);
+                    if (matchesToolType(st, type)) {
+                        for (int h = 4; h < 13; h++) {
+                            if (this.equipInv.getItem(h).isEmpty()) {
+                                this.equipInv.setItem(h, st.copy());
+                                inv.setItem(s, ItemStack.EMPTY);
+                                inv.setChanged();
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public void acceptRequestedTool(ServerPlayer player) {
+        if (this.pendingToolRequest == null) return;
+        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
+            ItemStack st = player.getInventory().getItem(i);
+            if (matchesToolType(st, this.pendingToolRequest)) {
+                for (int h = 4; h < 13; h++) {
+                    if (this.equipInv.getItem(h).isEmpty()) {
+                        this.equipInv.setItem(h, st.copy());
+                        player.getInventory().setItem(i, ItemStack.EMPTY);
+                        this.pendingToolRequest = null;
+                        player.displayClientMessage(Component.literal("<Марго> Спасибо! Уже бегу работать ♥").withStyle(ChatFormatting.LIGHT_PURPLE), false);
+                        return;
+                    }
+                }
+            }
+        }
+        player.displayClientMessage(Component.literal("<Марго> У тебя в инвентаре тоже не нашлось этого инструмента..."), false);
+        this.pendingToolRequest = null;
+    }
+
+    public void declineRequestedTool(ServerPlayer player) {
+        this.pendingToolRequest = null;
+        setMode(CompanionMode.FOLLOW);
+        player.displayClientMessage(Component.literal("<Марго> Хорошо, тогда просто побуду рядом!"), false);
+    }
+
+    public void finishCurrentTaskAndDeposit(ServerPlayer player) {
+        getNavigation().stop();
+        setTarget(null);
+        this.forceDepositNow = true;
+        setMode(CompanionMode.FOLLOW);
+        if (!this.lootInv.isEmpty()) {
+            player.displayClientMessage(Component.literal("<Марго> Заканчиваю работу! Отношу добычу в свой розовый сундук...").withStyle(ChatFormatting.LIGHT_PURPLE), false);
+        } else {
+            this.forceDepositNow = false;
+            player.displayClientMessage(Component.literal("<Марго> Задача завершена, рюкзак пуст — я рядом!"), false);
+        }
+    }
+
+    public BlockPos findNearestPinkChest(int radius) {
+        BlockPos origin = blockPosition();
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+    @Override
+    public void tick() {
+        super.tick();
+        if (this.chatCooldown > 0) this.chatCooldown--;
+        if (!level().isClientSide) {
+            syncEquipToEntity();
+            if (getHealth() < getMaxHealth() && ++this.regenTicks >= 80) {
+                this.regenTicks = 0;
+                heal(1.0F);
+            }
+            if (this.animTimer > 0 && --this.animTimer == 0) {
+                this.entityData.set(ANIM_STATE, 0);
+            }
+            if (getMode() == CompanionMode.SLEEP && level().isDay()) {
+                wakeUpWithMorning();
+            }
+
+            Player owner = getOwnerPlayer();
+            if (owner != null) {
+                if (this.ownerUuid == null) this.ownerUuid = owner.getUUID();
+                MargoVehicleRideHandler.tickVehicleAndCarry(this, owner);
+                boolean isClose = distanceTo(owner)  0) {
+                            MargoAfkPhoneHandler.tickPhoneCutscene(this, owner, getAfkPhoneScene(), --this.afkPhoneTimer);
+                            if (this.afkPhoneTimer == 0) {
+                                this.entityData.set(AFK_PHONE_SCENE, 0);
+                            }
+                        }
+                    } else {
+                        this.afkTicks = 0;
+                        this.afkPhoneTimer = 0;
+                        if (getAfkPhoneScene() != 0) {
+                            this.entityData.set(AFK_PHONE_SCENE, 0);
+                        }
+                    }
+                    this.lastOwnerPos = owner.position();
+                }
+            }
+        }
+    }
+
+    private void syncEquipToEntity() {
+        setItemSlot(EquipmentSlot.HEAD, this.equipInv.getItem(0));
+        setItemSlot(EquipmentSlot.CHEST, this.equipInv.getItem(1));
+        setItemSlot(EquipmentSlot.LEGS, this.equipInv.getItem(2));
+        setItemSlot(EquipmentSlot.FEET, this.equipInv.getItem(3));
+
+        CompanionMode mode = getMode();
+        ItemStack best = ItemStack.EMPTY;
+        for (int i = 4; i < 13; i++) {
+            ItemStack st = this.equipInv.getItem(i);
+            if (!st.isEmpty()) {
+                if ((mode == CompanionMode.GUARD || getTarget() != null) && st.getItem() instanceof SwordItem) { best = st; break; }
+                if (mode == CompanionMode.MINE && st.getItem() instanceof PickaxeItem) { best = st; break; }
+                if (mode == CompanionMode.CHOP && st.getItem() instanceof AxeItem) { best = st; break; }
+                if (mode == CompanionMode.FISH && st.getItem() instanceof FishingRodItem) { best = st; break; }
+                if (mode == CompanionMode.FARM && st.getItem() instanceof HoeItem) { best = st; break; }
+            }
+        }
+        if (best.isEmpty()) best = this.equipInv.getItem(4);
+        setItemSlot(EquipmentSlot.MAINHAND, best);
+    }
+
+    private void checkToolRequirementForMode(CompanionMode mode) {
+        String needed = switch (mode) {
+            case MINE -> "pickaxe";
+            case CHOP -> "axe";
+            case FISH -> "rod";
+            case GUARD -> "sword";
+            default -> null;
+        };
+
+        if (needed == null || hasToolTypeInHotbar(needed)) return;
+        if (tryTakeToolFromPinkChest(needed)) {
+            sendRareMessage("Взяла инструмент из своего розового сундучка!");
+            return;
+        }
+        this.pendingToolRequest = needed;
+        Player owner = getOwnerPlayer();
+        if (owner != null) {
+            String ru = switch (needed) {
+                case "pickaxe" -> "кирки";
+                case "axe" -> "топора";
+                case "rod" -> "удочки";
+                default -> "меча";
+            };
+            MutableComponent msg = Component.literal("<Марго> У меня нет " + ru + " и в сундуке пусто. Дашь мне? ")
+                    .append(Component.literal("[Дать]")
+                            .withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD)
+                            .withStyle(s -> s.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/margotool yes"))))
+                    .append(Component.literal(" "))
+                    .append(Component.literal("[Не сейчас]")
+                            .withStyle(ChatFormatting.RED)
+                            .withStyle(s -> s.withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND, "/margotool no"))));
+            owner.displayClientMessage(msg, false);
+        }
+    }
+
+    private boolean hasToolTypeInHotbar(String type) {
+        for (int i = 4; i < 13; i++) {
+            if (matchesToolType(this.equipInv.getItem(i), type)) return true;
+        }
+        return false;
+    }
+
+    private boolean matchesToolType(ItemStack st, String type) {
+        if (st.isEmpty()) return false;
+        return switch (type) {
+            case "pickaxe" -> st.getItem() instanceof PickaxeItem;
+            case "axe" -> st.getItem() instanceof AxeItem;
+            case "rod" -> st.getItem() instanceof FishingRodItem;
+            case "sword" -> st.getItem() instanceof SwordItem;
+            default -> false;
+        };
+    }
+
+    private boolean tryTakeToolFromPinkChest(String type) {
+        BlockPos chestPos = findNearestPinkChest(24);
+        if (chestPos != null) {
+            BlockEntity be = level().getBlockEntity(chestPos);
+            if (be instanceof Container inv) {
+                for (int s = 0; s < inv.getContainerSize(); s++) {
+                    ItemStack st = inv.getItem(s);
+                    if (matchesToolType(st, type)) {
+                        for (int h = 4; h < 13; h++) {
+                            if (this.equipInv.getItem(h).isEmpty()) {
+                                this.equipInv.setItem(h, st.copy());
+                                inv.setItem(s, ItemStack.EMPTY);
+                                inv.setChanged();
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public void acceptRequestedTool(ServerPlayer player) {
+        if (this.pendingToolRequest == null) return;
+        for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
+            ItemStack st = player.getInventory().getItem(i);
+            if (matchesToolType(st, this.pendingToolRequest)) {
+                for (int h = 4; h < 13; h++) {
+                    if (this.equipInv.getItem(h).isEmpty()) {
+                        this.equipInv.setItem(h, st.copy());
+                        player.getInventory().setItem(i, ItemStack.EMPTY);
+                        this.pendingToolRequest = null;
+                        player.displayClientMessage(Component.literal("<Марго> Спасибо! Уже бегу работать ♥").withStyle(ChatFormatting.LIGHT_PURPLE), false);
+                        return;
+                    }
+                }
+            }
+        }
+        player.displayClientMessage(Component.literal("<Марго> У тебя в инвентаре тоже не нашлось этого инструмента..."), false);
+        this.pendingToolRequest = null;
+    }
+
+    public void declineRequestedTool(ServerPlayer player) {
+        this.pendingToolRequest = null;
+        setMode(CompanionMode.FOLLOW);
+        player.displayClientMessage(Component.literal("<Марго> Хорошо, тогда просто побуду рядом!"), false);
+    }
+
+    public void finishCurrentTaskAndDeposit(ServerPlayer player) {
+        getNavigation().stop();
+        setTarget(null);
+        this.forceDepositNow = true;
+        setMode(CompanionMode.FOLLOW);
+        if (!this.lootInv.isEmpty()) {
+            player.displayClientMessage(Component.literal("<Марго> Заканчиваю работу! Отношу добычу в свой розовый сундук...").withStyle(ChatFormatting.LIGHT_PURPLE), false);
+        } else {
+            this.forceDepositNow = false;
+            player.displayClientMessage(Component.literal("<Марго> Задача завершена, рюкзак пуст — я рядом!"), false);
+        }
+    }
+
+    public BlockPos findNearestPinkChest(int radius) {
+        BlockPos origin = blockPosition();
+        BlockPos best = null;
+        double bestDist = Double.MAX_VALUE;
+        for (BlockPos pos : BlockPos.betweenClosed(origin.offset(-radius, -8, -radius), origin.offset(radius, 8, radius))) {
+            if (level().getBlockState(pos).is(BlondeCompanionMod.MARGO_PINK_CHEST)) {
+                double d = pos.distSqr(origin);
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = pos.immutable();
+                }
+            }
+        }
+        return best;
+    }
+
+    public boolean isLoot80PercentFull() {
+        int filled = 0;
+        for (int i = 0; i < this.lootInv.getContainerSize(); i++) {
+            if (!this.lootInv.getItem(i).isEmpty()) filled++;
+        }
+        return filled >= 12;
+    }
+
+    public void depositAllLootToChest(BlockPos chestPos) {
+        BlockEntity be = level().getBlockEntity(chestPos);
+        if (be instanceof Container inv) {
+            for (int i = 0; i < this.lootInv.getContainerSize(); i++) {
+                ItemStack stack = this.lootInv.getItem(i);
+                if (!stack.isEmpty()) {
+                    for (int s = 0; s < inv.getContainerSize(); s++) {
+                        ItemStack target = inv.getItem(s);
+                        if (target.isEmpty()) {
+                            inv.setItem(s, stack.copy());
