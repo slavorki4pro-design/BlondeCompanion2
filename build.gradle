@@ -1,0 +1,31 @@
+plugins {
+    id 'java'
+}
+
+group = project.maven_group
+version = project.mod_version
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+// The supplied mod JAR contains compiled .class files, not Java source files.
+// Include those original bytecode files in the output JAR without placing them
+// in src/main/resources or pretending they are editable .java sources.
+sourceSets {
+    main {
+        output.dir(layout.projectDirectory.dir('src/main/classes'), builtBy: tasks.named('processResources'))
+    }
+}
+
+tasks.named('jar') {
+    archiveBaseName = project.archives_base_name
+    archiveVersion = project.mod_version
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+}
+
+tasks.named('build') {
+    dependsOn tasks.named('jar')
+}
